@@ -1,15 +1,20 @@
+import 'dotenv/config';
 import express from 'express';
 import QRCode from 'qrcode';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { OrderStore } from './lib/store.mjs';
+import { initDb } from './lib/db.mjs';
+import { HttpError, login, logout, requireAuth } from './lib/auth.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 
 const PORT = process.env.PORT || 3100;
 const app = express();
-const store = new OrderStore(join(__dirname, 'data', 'db.json'));
+// Data disimpan di PostgreSQL Supabase (DATABASE_URL di .env), menggantikan data/db.json
+initDb();
+const store = new OrderStore();
 
 // CORS middleware
 app.use((req, res, next) => {
@@ -22,14 +27,14 @@ app.use((req, res, next) => {
   next();
 });
 
-app.use(express.json());
+app.use(express.json({ limit: '8mb' })); // foto menu dikirim sebagai base64
 app.use(express.static(join(__dirname, 'public')));
 
 // In-memory SSE connections
 // ticketToken -> Set of response objects
 const ticketSubscribers = new Map();
-// Set of staff response objects
-const staffSubscribers = new Set();
+// outletId -> Set of staff response objects (realtime hanya ke perangkat toko yang sama)
+const staffSubscribers = new Map();
 
 function broadcastToTicket(token, eventName, data) {
   const subscribers = ticketSubscribers.get(token);
@@ -44,10 +49,11 @@ function broadcastToTicket(token, eventName, data) {
   }
 }
 
-function broadcastToStaff(eventName, data) {
-  if (staffSubscribers.size === 0) return;
+function broadcastToStaff(outletId, eventName, data) {
+  const subscribers = staffSubscribers.get(String(outletId));
+  if (!subscribers || subscribers.size === 0) return;
   const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of staffSubscribers) {
+  for (const res of subscribers) {
     try {
       res.write(payload);
     } catch (err) {
@@ -64,102 +70,118 @@ setInterval(() => {
       try { res.write(ping); } catch (e) {}
     }
   }
-  for (const res of staffSubscribers) {
-    try { res.write(ping); } catch (e) {}
+  for (const set of staffSubscribers.values()) {
+    for (const res of set) {
+      try { res.write(ping); } catch (e) {}
+    }
   }
 }, 10000);
 
 // --- API ROUTES ---
 
-// 1. Config
-app.get('/api/v1/config', (req, res) => {
+// Express 4 tidak menangkap error async -> teruskan ke error handler JSON
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+// Wajib login (Authorization: Bearer <token>); semua data diambil per outlet_id device
+const auth = requireAuth();
+
+function baseUrlOf(req) {
   const protocol = req.headers['x-forwarded-proto'] || req.protocol;
   const host = req.get('host');
-  const cfg = store.getConfig();
+  return `${protocol}://${host}`;
+}
+
+// 0. Auth (Multi-Device)
+app.post('/api/v1/auth/login', wrap(async (req, res) => {
+  res.json(await login(req.body, req.ip));
+}));
+
+app.post('/api/v1/auth/logout', auth, wrap(async (req, res) => {
+  await logout(req.auth.deviceId);
+  res.json({ success: true });
+}));
+
+// 1. Config
+app.get('/api/v1/config', auth, wrap(async (req, res) => {
+  const cfg = await store.getConfig(req.auth.outletId);
   res.json({
     ...cfg,
-    baseUrl: `${protocol}://${host}`
+    baseUrl: baseUrlOf(req)
   });
-});
+}));
 
-const handleUpdateConfig = (req, res) => {
-  const updated = store.updateConfig(req.body);
-  const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-  const host = req.get('host');
+const handleUpdateConfig = wrap(async (req, res) => {
+  const updated = await store.updateConfig(req.auth.outletId, req.body);
   res.json({
     ...updated,
-    baseUrl: `${protocol}://${host}`
+    baseUrl: baseUrlOf(req)
   });
-};
-app.put('/api/v1/config', handleUpdateConfig);
-app.post('/api/v1/config', handleUpdateConfig);
+});
+app.put('/api/v1/config', auth, handleUpdateConfig);
+app.post('/api/v1/config', auth, handleUpdateConfig);
 
 // Categories & Products
-app.get('/api/v1/categories', (req, res) => {
-  res.json(store.getCategories());
-});
+app.get('/api/v1/categories', auth, wrap(async (req, res) => {
+  res.json(await store.getCategories(req.auth.outletId));
+}));
 
-app.get('/api/v1/products', (req, res) => {
-  res.json(store.getProducts());
-});
+app.get('/api/v1/products', auth, wrap(async (req, res) => {
+  res.json(await store.getProducts(req.auth.outletId));
+}));
 
-app.post('/api/v1/products', (req, res) => {
-  const p = store.addProduct(req.body);
+app.post('/api/v1/products', auth, wrap(async (req, res) => {
+  const p = await store.addProduct(req.auth.outletId, req.body);
   res.status(201).json(p);
-});
+}));
 
-app.put('/api/v1/products/:id', (req, res) => {
-  const p = store.updateProduct(req.params.id, req.body);
+app.put('/api/v1/products/:id', auth, wrap(async (req, res) => {
+  const p = await store.updateProduct(req.auth.outletId, req.params.id, req.body);
   if (!p) return res.status(404).json({ error: 'Product not found' });
   res.json(p);
-});
+}));
 
-app.delete('/api/v1/products/:id', (req, res) => {
-  const ok = store.deleteProduct(req.params.id);
+app.delete('/api/v1/products/:id', auth, wrap(async (req, res) => {
+  const ok = await store.deleteProduct(req.auth.outletId, req.params.id);
   if (!ok) return res.status(404).json({ error: 'Product not found' });
   res.json({ success: true });
-});
+}));
 
 // 1b. Next Queue Number (peek without creating)
-app.get('/api/v1/queue/next', (req, res) => {
+app.get('/api/v1/queue/next', auth, wrap(async (req, res) => {
   res.json({
-    nextQueue: store.peekNextQueueNumber()
+    nextQueue: await store.peekNextQueueNumber(req.auth.outletId)
   });
-});
+}));
 
 // 1c. Orders History & Reports
-app.get('/api/v1/orders', (req, res) => {
+app.get('/api/v1/orders', auth, wrap(async (req, res) => {
   const limit = parseInt(req.query.limit, 10) || 50;
-  res.json(store.getOrders(limit));
-});
+  res.json(await store.getOrders(req.auth.outletId, limit));
+}));
 
-app.get('/api/v1/reports/summary', (req, res) => {
-  const date = req.query.date || new Date().toISOString().slice(0, 10);
-  res.json(store.getDailySummary(date));
-});
+app.get('/api/v1/reports/summary', auth, wrap(async (req, res) => {
+  res.json(await store.getDailySummary(req.auth.outletId, req.query.date));
+}));
 
-app.get('/api/v1/reports/trends', (req, res) => {
+app.get('/api/v1/reports/trends', auth, wrap(async (req, res) => {
   const days = parseInt(req.query.days, 10) || 7;
-  res.json(store.getRevenueTrends(days));
-});
+  res.json(await store.getRevenueTrends(req.auth.outletId, days));
+}));
 
-app.get('/api/v1/reports/top-products', (req, res) => {
+app.get('/api/v1/reports/top-products', auth, wrap(async (req, res) => {
   const limit = parseInt(req.query.limit, 10) || 5;
-  res.json(store.getTopProducts(limit));
-});
+  res.json(await store.getTopProducts(req.auth.outletId, limit));
+}));
 
 // 2. Create POS Order
-app.post('/api/v1/pos/orders', async (req, res) => {
-  const { paymentMethod = 'cash', items = [], cashPaid = 0, outletName = 'Kedai Kopi Aksiva', customerName = 'Pelanggan', orderType = 'dine_in', tableNo = '' } = req.body;
+app.post('/api/v1/pos/orders', auth, wrap(async (req, res) => {
+  const { paymentMethod = 'cash', items = [], cashPaid = 0, customerName = 'Pelanggan', orderType = 'dine_in', tableNo = '' } = req.body;
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: 'Item pesanan tidak boleh kosong' });
   }
 
-  const { order, ticket } = store.createOrder({ paymentMethod, items, cashPaid, outletName, customerName, orderType, tableNo });
+  const { order, ticket } = await store.createOrder(req.auth.outletId, req.auth, { paymentMethod, items, cashPaid, customerName, orderType, tableNo });
 
-  const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-  const host = req.get('host');
-  const ticketUrl = `${protocol}://${host}/t/${ticket.token}`;
+  const ticketUrl = `${baseUrlOf(req)}/t/${ticket.token}`;
   ticket.ticketUrl = ticketUrl;
 
   // Generate QR Code SVG
@@ -170,8 +192,8 @@ app.post('/api/v1/pos/orders', async (req, res) => {
     color: { dark: '#000000', light: '#ffffff' }
   });
 
-  // Notify staff stream
-  broadcastToStaff('order_created', { ticket, order });
+  // Notify staff stream (hanya perangkat di toko yang sama)
+  broadcastToStaff(req.auth.outletId, 'order_created', { ticket, order });
 
   res.status(201).json({
     orderId: ticket.ticketId,
@@ -183,20 +205,20 @@ app.post('/api/v1/pos/orders', async (req, res) => {
     ticket,
     createdAt: ticket.createdAt
   });
-});
+}));
 
 // 3. Active Tickets for Staff
-app.get('/api/v1/queue/active', (req, res) => {
+app.get('/api/v1/queue/active', auth, wrap(async (req, res) => {
   res.json({
-    activeTickets: store.getActiveTickets(),
-    allTickets: store.getAllTickets(20)
+    activeTickets: await store.getActiveTickets(req.auth.outletId),
+    allTickets: await store.getAllTickets(req.auth.outletId, 20)
   });
-});
+}));
 
 // 4. Call Ticket
-app.post('/api/v1/queue/:ticketId/call', (req, res) => {
+app.post('/api/v1/queue/:ticketId/call', auth, wrap(async (req, res) => {
   const { ticketId } = req.params;
-  const ticket = store.callTicket(ticketId);
+  const ticket = await store.callTicket(req.auth.outletId, ticketId);
   if (!ticket) {
     return res.status(404).json({ error: 'Tiket antrean tidak ditemukan' });
   }
@@ -205,55 +227,55 @@ app.post('/api/v1/queue/:ticketId/call', (req, res) => {
   broadcastToTicket(ticket.token, 'ticket_update', ticket);
   broadcastToTicket(ticket.token, 'ticket:update', ticket);
   // Broadcast to staff
-  broadcastToStaff('ticket_updated', { ticket, action: 'call' });
+  broadcastToStaff(req.auth.outletId, 'ticket_updated', { ticket, action: 'call' });
 
   res.json({ success: true, ticket });
-});
+}));
 
 // 5. Recall Ticket
-app.post('/api/v1/queue/:ticketId/recall', (req, res) => {
+app.post('/api/v1/queue/:ticketId/recall', auth, wrap(async (req, res) => {
   const { ticketId } = req.params;
-  const ticket = store.recallTicket(ticketId);
+  const ticket = await store.recallTicket(req.auth.outletId, ticketId);
   if (!ticket) {
     return res.status(404).json({ error: 'Tiket antrean tidak ditemukan' });
   }
 
   broadcastToTicket(ticket.token, 'ticket_update', ticket);
   broadcastToTicket(ticket.token, 'ticket:update', ticket);
-  broadcastToStaff('ticket_updated', { ticket, action: 'recall' });
+  broadcastToStaff(req.auth.outletId, 'ticket_updated', { ticket, action: 'recall' });
 
   res.json({ success: true, ticket });
-});
+}));
 
 // 7. Complete Ticket
-app.post('/api/v1/queue/:ticketId/complete', (req, res) => {
+app.post('/api/v1/queue/:ticketId/complete', auth, wrap(async (req, res) => {
   const { ticketId } = req.params;
-  const ticket = store.completeTicket(ticketId);
+  const ticket = await store.completeTicket(req.auth.outletId, ticketId);
   if (!ticket) {
     return res.status(404).json({ error: 'Tiket antrean tidak ditemukan' });
   }
 
   broadcastToTicket(ticket.token, 'ticket_update', ticket);
   broadcastToTicket(ticket.token, 'ticket:update', ticket);
-  broadcastToStaff('ticket_updated', { ticket, action: 'complete' });
+  broadcastToStaff(req.auth.outletId, 'ticket_updated', { ticket, action: 'complete' });
 
   res.json({ success: true, ticket });
-});
+}));
 
-// 7. Get Customer Ticket by Token
-app.get('/api/v1/tickets/:token', (req, res) => {
+// 7. Get Customer Ticket by Token (PUBLIK, tanpa token kasir)
+app.get('/api/v1/tickets/:token', wrap(async (req, res) => {
   const { token } = req.params;
-  const ticket = store.getTicketByToken(token);
+  const ticket = await store.getTicketByToken(token);
   if (!ticket) {
     return res.status(404).json({ error: 'Tiket antrean tidak ditemukan atau sudah kedaluwarsa' });
   }
   res.json({ ticket });
-});
+}));
 
-// 8. Customer Realtime SSE Stream
-app.get('/api/v1/tickets/:token/stream', (req, res) => {
+// 8. Customer Realtime SSE Stream (PUBLIK)
+app.get('/api/v1/tickets/:token/stream', wrap(async (req, res) => {
   const { token } = req.params;
-  const ticket = store.getTicketByToken(token);
+  const ticket = await store.getTicketByToken(token);
   if (!ticket) {
     return res.status(404).send('Tiket tidak ditemukan');
   }
@@ -282,10 +304,13 @@ app.get('/api/v1/tickets/:token/stream', (req, res) => {
       }
     }
   });
-});
+}));
 
-// 9. Staff Realtime SSE Stream
-app.get('/api/v1/staff/stream', (req, res) => {
+// 9. Staff Realtime SSE Stream (EventSource tidak bisa kirim header -> token boleh via ?token=)
+app.get('/api/v1/staff/stream', requireAuth({ allowQueryToken: true }), wrap(async (req, res) => {
+  const outletKey = String(req.auth.outletId);
+  const activeTickets = await store.getActiveTickets(req.auth.outletId);
+
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
@@ -293,15 +318,34 @@ app.get('/api/v1/staff/stream', (req, res) => {
     'X-Accel-Buffering': 'no'
   });
 
-  staffSubscribers.add(res);
+  if (!staffSubscribers.has(outletKey)) {
+    staffSubscribers.set(outletKey, new Set());
+  }
+  staffSubscribers.get(outletKey).add(res);
 
   // Send initial snapshot
-  const activeTickets = store.getActiveTickets();
   res.write(`event: staff_sync\ndata: ${JSON.stringify({ activeTickets })}\n\n`);
 
   req.on('close', () => {
-    staffSubscribers.delete(res);
+    const subs = staffSubscribers.get(outletKey);
+    if (subs) {
+      subs.delete(res);
+      if (subs.size === 0) {
+        staffSubscribers.delete(outletKey);
+      }
+    }
   });
+}));
+
+// Error handler JSON untuk seluruh /api
+// eslint-disable-next-line no-unused-vars
+app.use('/api', (err, req, res, next) => {
+  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message, code: err.code });
+  if (err?.type === 'entity.too.large') return res.status(413).json({ error: 'Ukuran data terlalu besar.' });
+  if (err?.type === 'entity.parse.failed') return res.status(400).json({ error: 'Body JSON tidak valid.' });
+  if (err?.code === '22P02') return res.status(404).json({ error: 'Data tidak ditemukan (ID tidak valid).' });
+  console.error('[api error]', req.method, req.originalUrl, err);
+  res.status(500).json({ error: 'Terjadi kesalahan pada server.' });
 });
 
 // --- PAGE ROUTING ---

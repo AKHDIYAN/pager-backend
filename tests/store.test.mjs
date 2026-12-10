@@ -1,64 +1,37 @@
+// Store kini memakai PostgreSQL (lihat lib/store.mjs); uji end-to-end dijalankan
+// terhadap database. File ini menguji bagian yang bisa diuji tanpa database.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { OrderStore } from '../lib/store.mjs';
+import { randomBytes, scryptSync } from 'node:crypto';
+import bcrypt from 'bcryptjs';
+import { verifyPassword } from '../lib/password.mjs';
+import { hashToken } from '../lib/auth.mjs';
 
-function createTempStore(t) {
-  const dir = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'pager-test-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const dbFile = join(dir, 'test-db.json');
-  return { dbFile, store: new OrderStore(dbFile) };
-}
-
-test('OrderStore creates order with sequential queueNumber and token', (t) => {
-  const { dbFile, store } = createTempStore(t);
-
-  const res1 = store.createOrder({
-    paymentMethod: 'cash',
-    items: [{ productName: 'Kopi Susu', quantity: 1, unitPrice: 18000, notes: 'Less sugar' }],
-    cashPaid: 20000
-  });
-
-  assert.equal(res1.ticket.queueNumber, 'A001');
-  assert.equal(res1.ticket.status, 'preparing');
-  assert.equal(res1.ticket.callCount, 0);
-  assert.match(res1.ticket.token, /^[0-9a-f]{48}$/);
-
-  const res2 = store.createOrder({
-    paymentMethod: 'qris',
-    items: [{ productName: 'Roti Bakar', quantity: 2, unitPrice: 15000 }]
-  });
-  assert.equal(res2.ticket.queueNumber, 'A002');
-
-  // Verify persistence
-  const reloaded = new OrderStore(dbFile);
-  const fetched = reloaded.getTicketByToken(res1.ticket.token);
-  assert.equal(fetched.queueNumber, 'A001');
-  assert.equal(fetched.itemsSummary, '1x Kopi Susu (Less sugar)');
+test('verifyPassword: bcrypt ($2a$/$2b$)', async () => {
+  const h = bcrypt.hashSync('Rahasia123', 4);
+  assert.equal(await verifyPassword('Rahasia123', h), true);
+  assert.equal(await verifyPassword('salah', h), false);
 });
 
-test('OrderStore status lifecycle: preparing -> ready (call) -> recall -> completed', (t) => {
-  const { store } = createTempStore(t);
+test('verifyPassword: scrypt$<saltHex>$<hashHex> (salt sebagai string hex)', async () => {
+  const salt = randomBytes(16).toString('hex');
+  const stored = `scrypt$${salt}$${scryptSync('kasir123', salt, 64).toString('hex')}`;
+  assert.equal(stored.length, 168);
+  assert.equal(await verifyPassword('kasir123', stored), true);
+  assert.equal(await verifyPassword('kasir124', stored), false);
+});
 
-  const { ticket } = store.createOrder({
-    items: [{ productName: 'Teh Tarik', quantity: 1, unitPrice: 12000 }]
-  });
+test('verifyPassword: scrypt dengan salt sebagai bytes', async () => {
+  const saltBuf = randomBytes(16);
+  const stored = `scrypt$${saltBuf.toString('hex')}$${scryptSync('kasir123', saltBuf, 64).toString('hex')}`;
+  assert.equal(await verifyPassword('kasir123', stored), true);
+});
 
-  // Call
-  const called = store.callTicket(ticket.ticketId);
-  assert.equal(called.status, 'ready');
-  assert.equal(called.callCount, 1);
-  assert.ok(called.calledAt);
+test('verifyPassword: hash kosong / format tak dikenal -> false', async () => {
+  assert.equal(await verifyPassword('x', null), false);
+  assert.equal(await verifyPassword('x', 'plain-text'), false);
+});
 
-  // Recall
-  const recalled = store.recallTicket(ticket.ticketId);
-  assert.equal(recalled.status, 'ready');
-  assert.equal(recalled.callCount, 2);
-
-  // Complete
-  const completed = store.completeTicket(ticket.ticketId);
-  assert.equal(completed.status, 'completed');
-  assert.ok(completed.completedAt);
+test('hashToken = sha256 hex', () => {
+  assert.equal(hashToken('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
 });
