@@ -340,11 +340,11 @@
 
     <!-- Connection Status -->
     <div id="connection-status" class="connection-status">
-      🟢 Terhubung Real-Time
+      ⏳ Memuat tiket…
     </div>
 
     <!-- Main Ticket Card -->
-    <div class="ticket-card">
+    <div id="ticket-card" class="ticket-card hidden">
       <!-- Queue Number Box -->
       <div class="queue-number-box">
         <div id="queue-number" class="queue-number">A001</div>
@@ -374,15 +374,15 @@
     </div>
 
     <!-- Notification Button -->
-    <button id="btn-notification" class="notification-btn" onclick="handleSoundButtonClick()">
+    <button id="btn-notification" class="notification-btn hidden" onclick="handleSoundButtonClick()">
       <span class="bell-icon" id="bell-icon">🔔</span>
       <span id="btn-text">🔔 KLIK DI SINI: AKTIFKAN & TES SUARA PAGER</span>
     </button>
-    <div id="sound-hint" class="sound-hint" style="color:#DC2626; font-weight:700;">⚠️ Klik tombol kuning di atas agar browser mengizinkan suara + pastikan HP tidak di-silent</div>
+    <div id="sound-hint" class="sound-hint hidden" style="color:#DC2626; font-weight:700;">⚠️ Klik tombol kuning di atas agar browser mengizinkan suara + pastikan HP tidak di-silent</div>
 
     <!-- Footer -->
     <div class="footer">
-      Kedai Kopi Aksiva &bull; Digital Pager System
+      <span id="footer-outlet"></span>Digital Pager System
     </div>
   </div>
 
@@ -414,6 +414,15 @@
     let eventSource = null;
     let reminderTimer = null;
 
+    // Status halaman: loading | live | notfound | retrying | demo.
+    // SSE, polling, dan visibilitychange hanya bekerja di 'live'; 'notfound' & 'demo' tidak melakukan request.
+    let pageState = 'loading';
+    let retryTimer = null;
+    let retryDelay = 3000;      // 3 dtk, berlipat sampai maks 30 dtk
+    let loadInFlight = false;
+    const RETRY_MAX = 30000;
+    const NOT_FOUND_MSG = '⚠️ Tiket tidak ditemukan atau sudah kedaluwarsa';
+
     // Elements
     const audioEl = document.getElementById('pager-audio');
     const demoBar = document.getElementById('demo-bar');
@@ -427,6 +436,31 @@
     const btnText = document.getElementById('btn-text');
     const bellIcon = document.getElementById('bell-icon');
     const soundHint = document.getElementById('sound-hint');
+    const ticketCard = document.getElementById('ticket-card');
+    const footerOutlet = document.getElementById('footer-outlet');
+
+    // Escape teks dari pengguna sebelum disisipkan ke template HTML
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+      })[ch]);
+    }
+
+    function setTicketVisible(visible) {
+      [ticketCard, btnNotification, soundHint].forEach((el) => el.classList.toggle('hidden', !visible));
+    }
+
+    function setStatus(text, cls) {
+      connectionStatus.textContent = text;
+      connectionStatus.className = cls ? `connection-status ${cls}` : 'connection-status';
+    }
+
+    // Hentikan semua koneksi/timer realtime (dipakai saat keluar dari status 'live')
+    function stopRealtime() {
+      if (eventSource) { try { eventSource.close(); } catch (e) {} eventSource = null; }
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+    }
 
     function formatRupiah(amount) {
       return 'Rp ' + (amount || 0).toLocaleString('id-ID');
@@ -581,6 +615,9 @@
     // ==========================================
     function renderTicket(data) {
       ticket = data;
+      setTicketVisible(true);
+      const outletName = pageState === 'demo' ? 'Kedai Kopi Aksiva' : (ticket.outletName || '');
+      footerOutlet.textContent = outletName ? `${outletName} • ` : '';
       queueNumber.textContent = ticket.queueNumber || 'A001';
       statusBar.classList.remove('ready', 'completed');
 
@@ -626,14 +663,14 @@
         <div class="order-item">
           <div class="item-header">
             <div>
-              <div class="item-name">${item.name}</div>
+              <div class="item-name">${escapeHtml(item.name)}</div>
               <div class="item-unit">${formatRupiah(item.price || item.unitPrice)} / ${item.quantity > 1 ? item.quantity + ' pcs' : 'pcs'}</div>
             </div>
             <div class="item-price">${formatRupiah((item.price || item.unitPrice) * item.quantity)}</div>
           </div>
           ${item.notes ? `
             <div class="item-notes">
-              ${item.notes.split(',').map(n => `<span class="note-tag">${n.trim()}</span>`).join('')}
+              ${String(item.notes).split(',').map(n => `<span class="note-tag">${escapeHtml(n.trim())}</span>`).join('')}
             </div>
           ` : ''}
         </div>
@@ -665,6 +702,8 @@
     };
 
     function startDemoMode(notice) {
+      pageState = 'demo';
+      stopRealtime();
       demoBar.classList.remove('hidden');
       connectionStatus.textContent = notice || '🎨 Mode Pratinjau Desain Figma (Interaktif)';
       connectionStatus.className = 'connection-status demo';
@@ -700,7 +739,7 @@
     function startPolling() {
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = setInterval(async () => {
-        if (!token) return;
+        if (!token || pageState !== 'live') return;
         try {
           const res = await fetch(`/api/v1/tickets/${token}`);
           if (res.ok) {
@@ -716,7 +755,7 @@
     }
 
     function connectSSE() {
-      if (!token) return;
+      if (!token || pageState !== 'live') return;
       if (eventSource) {
         try { eventSource.close(); } catch(e) {}
       }
@@ -725,6 +764,7 @@
         eventSource = new EventSource(`/api/v1/tickets/${token}/stream`);
 
         const handleIncoming = (e) => {
+          if (pageState !== 'live') return;
           try {
             const data = JSON.parse(e.data);
             handleTicketData(data);
@@ -742,11 +782,13 @@
         eventSource.onmessage = handleIncoming;
 
         eventSource.onopen = () => {
+          if (pageState !== 'live') return;
           connectionStatus.textContent = '🟢 Terhubung Real-Time (Live)';
           connectionStatus.className = 'connection-status';
         };
 
         eventSource.onerror = () => {
+          if (pageState !== 'live') return;
           connectionStatus.textContent = '🟡 Mode Backup Polling Aktif';
           connectionStatus.className = 'connection-status';
         };
@@ -757,32 +799,62 @@
       startPolling();
     }
 
-    function loadLiveTicket(tkn) {
+    function showNotFound() {
+      pageState = 'notfound';
+      stopRealtime();
+      setTicketVisible(false);
+      setStatus(NOT_FOUND_MSG, 'offline');
+    }
+
+    function scheduleRetry() {
+      pageState = 'retrying';
+      setStatus('🔴 Gagal terhubung, mencoba lagi…', 'offline');
+      if (retryTimer) clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => { retryTimer = null; loadLiveTicket(token); }, retryDelay);
+      retryDelay = Math.min(retryDelay * 2, RETRY_MAX);
+    }
+
+    async function loadLiveTicket(tkn) {
+      if (loadInFlight || pageState === 'notfound' || pageState === 'demo') return;
+      loadInFlight = true;
       demoBar.classList.add('hidden');
-      fetch(`/api/v1/tickets/${tkn}`)
-        .then(res => {
-          if (!res.ok) throw new Error('Not found');
-          return res.json();
-        })
-        .then(data => {
-          if (data && data.ticket) {
-            token = tkn;
-            lastCallCount = data.ticket.callCount || 0;
-            renderTicket(data.ticket);
-            connectSSE();
-          } else {
-            startDemoMode('⚠️ Tiket Selesai / Kadaluarsa • Menampilkan Pratinjau');
-          }
-        })
-        .catch(err => {
-          console.warn('Live ticket not found, switching to demo mode:', err);
-          startDemoMode('⚠️ Tiket Tidak Ditemukan • Menampilkan Pratinjau Figma');
-        });
+      let res;
+      try {
+        res = await fetch(`/api/v1/tickets/${encodeURIComponent(tkn)}`);
+      } catch (err) {
+        loadInFlight = false;
+        console.warn('Gagal memuat tiket (jaringan):', err);
+        scheduleRetry();
+        return;
+      }
+      loadInFlight = false;
+      if (res.status === 404) { showNotFound(); return; }
+      if (!res.ok) { scheduleRetry(); return; }
+
+      let data = null;
+      try { data = await res.json(); } catch (e) { scheduleRetry(); return; }
+      if (!data || !data.ticket) { showNotFound(); return; }
+
+      token = tkn;
+      retryDelay = 3000;
+      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+      pageState = 'live';
+      setStatus('🟢 Terhubung Real-Time');
+      lastCallCount = data.ticket.callCount || 0;
+      renderTicket(data.ticket);
+      connectSSE();
     }
 
     // Re-check state when mobile screen unlocks or browser tab regains focus
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && token) {
+      if (document.visibilityState !== 'visible' || !token) return;
+      if (pageState === 'retrying') {
+        // Coba ulang langsung saat pelanggan kembali ke tab
+        if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+        loadLiveTicket(token);
+        return;
+      }
+      if (pageState === 'live') {
         fetch(`/api/v1/tickets/${token}`)
           .then(r => r.json())
           .then(d => { if (d && d.ticket) handleTicketData(d.ticket); })
@@ -793,7 +865,7 @@
       }
     });
 
-    // Auto-detect token from URL or find latest active order
+    // Ambil token dari URL; demo hanya lewat ?demo=1
     async function initPage() {
       // 1. Check if token in URL
       const path = window.location.pathname;
@@ -804,33 +876,20 @@
         foundToken = path.split('/t/')[1].split('/')[0].split('?')[0].trim();
       }
 
+      // Mode demo hanya jika diminta eksplisit lewat ?demo=1 (tanpa request ke server)
+      if (params.get('demo') === '1') {
+        startDemoMode('🎨 Mode Pratinjau Desain Figma (Interaktif)');
+        return;
+      }
+
       if (foundToken) {
         token = foundToken;
         loadLiveTicket(token);
         return;
       }
 
-      // 2. If no token in URL, check if there is an active order in store
-      try {
-        const res = await fetch('/api/v1/queue/active');
-        if (res.ok) {
-          const data = await res.json();
-          if (data && data.activeTickets && data.activeTickets.length > 0) {
-            // Pick newest active ticket
-            const newest = data.activeTickets[data.activeTickets.length - 1];
-            token = newest.token;
-            console.log('Auto-connected to latest active ticket:', token, newest.queueNumber);
-            window.history.replaceState({}, '', `/t/${token}`);
-            loadLiveTicket(token);
-            return;
-          }
-        }
-      } catch(e) {
-        console.warn('Auto-find active ticket failed:', e);
-      }
-
-      // 3. Fallback to interactive demo mode
-      startDemoMode('🎨 Mode Pratinjau Desain Figma (Interaktif)');
+      // Tanpa token: tidak ada tiket untuk ditampilkan
+      showNotFound();
     }
 
     initPage();
