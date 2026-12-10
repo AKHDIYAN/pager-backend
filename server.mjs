@@ -215,10 +215,25 @@ app.get('/api/v1/queue/active', auth, wrap(async (req, res) => {
   });
 }));
 
+// Order yang sudah selesai/dibatalkan tidak boleh dipanggil/diselesaikan lagi → 409.
+// Error lain diteruskan ke error handler /api seperti biasa.
+async function runQueueAction(res, action) {
+  try {
+    return await action();
+  } catch (err) {
+    if (err instanceof HttpError && err.code === 'INVALID_STATUS') {
+      res.status(409).json({ error: err.message, code: err.code, status: err.currentStatus });
+      return undefined;
+    }
+    throw err;
+  }
+}
+
 // 4. Call Ticket
 app.post('/api/v1/queue/:ticketId/call', auth, wrap(async (req, res) => {
   const { ticketId } = req.params;
-  const ticket = await store.callTicket(req.auth.outletId, ticketId);
+  const ticket = await runQueueAction(res, () => store.callTicket(req.auth.outletId, ticketId));
+  if (ticket === undefined) return; // sudah dibalas 409
   if (!ticket) {
     return res.status(404).json({ error: 'Tiket antrean tidak ditemukan' });
   }
@@ -235,7 +250,8 @@ app.post('/api/v1/queue/:ticketId/call', auth, wrap(async (req, res) => {
 // 5. Recall Ticket
 app.post('/api/v1/queue/:ticketId/recall', auth, wrap(async (req, res) => {
   const { ticketId } = req.params;
-  const ticket = await store.recallTicket(req.auth.outletId, ticketId);
+  const ticket = await runQueueAction(res, () => store.recallTicket(req.auth.outletId, ticketId));
+  if (ticket === undefined) return; // sudah dibalas 409
   if (!ticket) {
     return res.status(404).json({ error: 'Tiket antrean tidak ditemukan' });
   }
@@ -250,7 +266,8 @@ app.post('/api/v1/queue/:ticketId/recall', auth, wrap(async (req, res) => {
 // 7. Complete Ticket
 app.post('/api/v1/queue/:ticketId/complete', auth, wrap(async (req, res) => {
   const { ticketId } = req.params;
-  const ticket = await store.completeTicket(req.auth.outletId, ticketId);
+  const ticket = await runQueueAction(res, () => store.completeTicket(req.auth.outletId, ticketId));
+  if (ticket === undefined) return; // sudah dibalas 409
   if (!ticket) {
     return res.status(404).json({ error: 'Tiket antrean tidak ditemukan' });
   }

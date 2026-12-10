@@ -6,6 +6,7 @@ import { randomBytes, scryptSync } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { verifyPassword } from '../lib/password.mjs';
 import { hashToken } from '../lib/auth.mjs';
+import { invalidStatusMessage } from '../lib/store.mjs';
 
 test('verifyPassword: bcrypt ($2a$/$2b$)', async () => {
   const h = bcrypt.hashSync('Rahasia123', 4);
@@ -34,4 +35,12 @@ test('verifyPassword: hash kosong / format tak dikenal -> false', async () => {
 
 test('hashToken = sha256 hex', () => {
   assert.equal(hashToken('abc'), 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+});
+
+// Perbaikan 2: pesan 409 untuk aksi antrean pada order yang sudah tidak aktif
+test('invalidStatusMessage: completed / cancelled / lainnya', () => {
+  assert.equal(invalidStatusMessage('A012', 'completed'), 'Pesanan A012 sudah selesai');
+  assert.equal(invalidStatusMessage('A003', 'cancelled'), 'Pesanan A003 sudah dibatalkan');
+  assert.equal(invalidStatusMessage(null, 'completed'), 'Pesanan ini sudah selesai');
+  assert.match(invalidStatusMessage('A001', 'aneh'), /status: aneh/);
 });
