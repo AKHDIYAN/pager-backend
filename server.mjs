@@ -124,6 +124,22 @@ app.get('/api/v1/categories', auth, wrap(async (req, res) => {
   res.json(await store.getCategories(req.auth.outletId));
 }));
 
+app.post('/api/v1/categories', auth, wrap(async (req, res) => {
+  res.status(201).json(await store.addCategory(req.auth.outletId, req.body));
+}));
+
+app.put('/api/v1/categories/:id', auth, wrap(async (req, res) => {
+  const c = await store.updateCategory(req.auth.outletId, req.params.id, req.body);
+  if (!c) return res.status(404).json({ error: 'Kategori tidak ditemukan' });
+  res.json(c);
+}));
+
+app.delete('/api/v1/categories/:id', auth, wrap(async (req, res) => {
+  const ok = await store.deleteCategory(req.auth.outletId, req.params.id);
+  if (!ok) return res.status(404).json({ error: 'Kategori tidak ditemukan' });
+  res.json({ success: true });
+}));
+
 app.get('/api/v1/products', auth, wrap(async (req, res) => {
   res.json(await store.getProducts(req.auth.outletId));
 }));
@@ -155,7 +171,7 @@ app.get('/api/v1/queue/next', auth, wrap(async (req, res) => {
 // 1c. Orders History & Reports
 app.get('/api/v1/orders', auth, wrap(async (req, res) => {
   const limit = parseInt(req.query.limit, 10) || 50;
-  res.json(await store.getOrders(req.auth.outletId, limit));
+  res.json(await store.getOrders(req.auth.outletId, limit, req.query.date));
 }));
 
 app.get('/api/v1/reports/summary', auth, wrap(async (req, res) => {
@@ -165,6 +181,10 @@ app.get('/api/v1/reports/summary', auth, wrap(async (req, res) => {
 app.get('/api/v1/reports/trends', auth, wrap(async (req, res) => {
   const days = parseInt(req.query.days, 10) || 7;
   res.json(await store.getRevenueTrends(req.auth.outletId, days));
+}));
+
+app.get('/api/v1/reports/hourly', auth, wrap(async (req, res) => {
+  res.json(await store.getHourlySales(req.auth.outletId, req.query.date));
 }));
 
 app.get('/api/v1/reports/top-products', auth, wrap(async (req, res) => {
