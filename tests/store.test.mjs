@@ -6,7 +6,7 @@ import { randomBytes, scryptSync } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { verifyPassword } from '../lib/password.mjs';
 import { hashToken } from '../lib/auth.mjs';
-import { invalidStatusMessage, parseCategoryInput, priceOrderItems } from '../lib/store.mjs';
+import { invalidStatusMessage, parseCategoryInput, priceOrderItems, resolveCashPayment } from '../lib/store.mjs';
 
 test('verifyPassword: bcrypt ($2a$/$2b$)', async () => {
   const h = bcrypt.hashSync('Rahasia123', 4);
@@ -111,4 +111,34 @@ test('priceOrderItems: penolakan 400', () => {
     assert.deepEqual(code(() => priceOrderItems([{ productId: bad }], catalog)), [400, 'PRODUCT_NOT_SYNCED', undefined], String(bad));
   }
   assert.throws(() => priceOrderItems([{ productId: -5 }], catalog), /Menu belum tersinkron ke server/);
+});
+
+// Perbaikan 8: validasi uang tunai
+const cashErr = (fn) => { try { fn(); } catch (e) { return [e.status, e.code, e.extra]; } return null; };
+
+test('resolveCashPayment: tunai kosong/0 = uang pas, lebih = kembalian', () => {
+  for (const v of [undefined, null, '', 0]) assert.deepEqual(resolveCashPayment('cash', v, 25000), { cashPaid: 25000, cashChange: 0 }, String(v));
+  assert.deepEqual(resolveCashPayment('cash', 25000, 25000), { cashPaid: 25000, cashChange: 0 });
+  assert.deepEqual(resolveCashPayment('cash', 50000, 25000), { cashPaid: 50000, cashChange: 25000 });
+  assert.deepEqual(resolveCashPayment('cash', 100_000_000, 25000), { cashPaid: 100_000_000, cashChange: 99_975_000 });
+});
+
+test('resolveCashPayment: tunai kurang -> 400 CASH_INSUFFICIENT + shortfall', () => {
+  assert.deepEqual(cashErr(() => resolveCashPayment('cash', 20000, 25000)),
+    [400, 'CASH_INSUFFICIENT', { shortfall: 5000, serverTotal: 25000 }]);
+  assert.throws(() => resolveCashPayment('cash', 1, 1234567), /Uang tunai kurang Rp 1\.234\.566/);
+});
+
+test('resolveCashPayment: nominal tidak valid -> 400 INVALID_INPUT', () => {
+  for (const v of [-1, 1.5, '50000', true, 100_000_001, NaN, Infinity, {}]) {
+    assert.deepEqual(cashErr(() => resolveCashPayment('cash', v, 25000))?.slice(0, 2), [400, 'INVALID_INPUT'], String(v));
+  }
+});
+
+test('resolveCashPayment: non-tunai selalu total & kembalian 0', () => {
+  for (const m of ['qris', 'card', 'transfer', 'ewallet']) {
+    for (const v of [999_999_999, 'abc', -5, 0, undefined]) {
+      assert.deepEqual(resolveCashPayment(m, v, 30000), { cashPaid: 30000, cashChange: 0 });
+    }
+  }
 });
