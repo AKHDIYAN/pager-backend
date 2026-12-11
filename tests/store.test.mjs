@@ -6,7 +6,7 @@ import { randomBytes, scryptSync } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { verifyPassword } from '../lib/password.mjs';
 import { hashToken } from '../lib/auth.mjs';
-import { invalidStatusMessage, parseCategoryInput } from '../lib/store.mjs';
+import { invalidStatusMessage, parseCategoryInput, priceOrderItems } from '../lib/store.mjs';
 
 test('verifyPassword: bcrypt ($2a$/$2b$)', async () => {
   const h = bcrypt.hashSync('Rahasia123', 4);
@@ -59,4 +59,56 @@ test('parseCategoryInput partial: hanya field yang dikirim', () => {
   assert.deepEqual(parseCategoryInput({ sortOrder: 5 }, { partial: true }), { sortOrder: 5 });
   assert.deepEqual(parseCategoryInput({}, { partial: true }), {});
   assert.throws(() => parseCategoryInput({ name: '' }, { partial: true }), (e) => e.status === 400);
+});
+
+// Perbaikan 6: harga dihitung dari data produk server
+const catalog = new Map([
+  [1, { id: 1, name: 'Kopi Susu', price: 18000, is_available: true,
+        add_ons: [{ id: '1', name: 'Extra Shot', price: 5000 }, { id: '2', name: 'Oat Milk', price: 7000 }, { id: 'es', name: 'Es', price: 0 }] }],
+  [2, { id: 2, name: 'Roti Bakar', price: 15000, is_available: true, add_ons: [] }],
+  [3, { id: 3, name: 'Croissant', price: 20000, is_available: false, add_ons: [] }],
+]);
+const code = (fn) => { try { fn(); } catch (e) { return [e.status, e.code, e.extra?.productName]; } return null; };
+
+test('priceOrderItems: harga & nama dari server, harga client diabaikan', () => {
+  const r = priceOrderItems([{ productId: 1, name: 'Palsu', unitPrice: 1, price: 1, subtotal: 1, quantity: 2 }], catalog);
+  assert.equal(r.lines[0].unitPrice, 18000);
+  assert.equal(r.lines[0].name, 'Kopi Susu');
+  assert.equal(r.lines[0].subtotal, 36000);
+  assert.equal(r.total, 36000);
+});
+
+test('priceOrderItems: add-on dijumlahkan (id string, angka, objek APK lama); dobel dihitung sekali', () => {
+  const r = priceOrderItems([
+    { productId: 1, quantity: 1, selectedAddOns: ['1', 2] },
+    { id: '1', quantity: 3, selectedAddOns: [{ id: '1', name: 'x', price: 1 }, { id: '1' }, 'es'] },
+  ], catalog);
+  assert.equal(r.lines[0].unitPrice, 18000 + 5000 + 7000);
+  assert.deepEqual(r.lines[0].addOns.map((a) => a.name), ['Extra Shot', 'Oat Milk']);
+  assert.equal(r.lines[1].productId, 1);
+  assert.equal(r.lines[1].unitPrice, 23000);
+  assert.equal(r.lines[1].addOns.length, 2);
+  assert.equal(r.total, 30000 + 69000);
+});
+
+test('priceOrderItems: beberapa item, notes, kuantitas dinormalkan', () => {
+  const r = priceOrderItems([
+    { productId: 2, quantity: 0, notes: '  tanpa gula  ' },
+    { productId: '2', quantity: '2' },
+  ], catalog);
+  assert.equal(r.lines[0].quantity, 1);
+  assert.equal(r.lines[0].notes, 'tanpa gula');
+  assert.equal(r.lines[1].quantity, 2);
+  assert.equal(r.total, 45000);
+});
+
+test('priceOrderItems: penolakan 400', () => {
+  assert.deepEqual(code(() => priceOrderItems([{ productId: 99 }], catalog)), [400, 'PRODUCT_NOT_FOUND', undefined]);
+  assert.deepEqual(code(() => priceOrderItems([{ productId: 3 }], catalog)), [400, 'PRODUCT_UNAVAILABLE', 'Croissant']);
+  assert.deepEqual(code(() => priceOrderItems([{ productId: 1, selectedAddOns: ['9'] }], catalog)), [400, 'ADDON_UNAVAILABLE', 'Kopi Susu']);
+  assert.deepEqual(code(() => priceOrderItems([{ productId: 2, selectedAddOns: [{ id: '1' }] }], catalog)), [400, 'ADDON_UNAVAILABLE', 'Roti Bakar']);
+  for (const bad of [-1700000000000, 0, null, undefined, 'abc', '1.5', 1.5, true, '']) {
+    assert.deepEqual(code(() => priceOrderItems([{ productId: bad }], catalog)), [400, 'PRODUCT_NOT_SYNCED', undefined], String(bad));
+  }
+  assert.throws(() => priceOrderItems([{ productId: -5 }], catalog), /Menu belum tersinkron ke server/);
 });

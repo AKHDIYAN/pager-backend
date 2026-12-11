@@ -205,12 +205,12 @@ app.get('/api/v1/reports/top-products', auth, wrap(async (req, res) => {
 
 // 2. Create POS Order
 app.post('/api/v1/pos/orders', auth, wrap(async (req, res) => {
-  const { paymentMethod = 'cash', items = [], cashPaid = 0, customerName = 'Pelanggan', orderType = 'dine_in', tableNo = '' } = req.body;
+  const { paymentMethod = 'cash', items = [], cashPaid = 0, customerName = 'Pelanggan', orderType = 'dine_in', tableNo = '', expectedTotal = null } = req.body;
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: 'Item pesanan tidak boleh kosong' });
   }
 
-  const { order, ticket } = await store.createOrder(req.auth.outletId, req.auth, { paymentMethod, items, cashPaid, customerName, orderType, tableNo });
+  const { order, ticket } = await store.createOrder(req.auth.outletId, req.auth, { paymentMethod, items, cashPaid, customerName, orderType, tableNo, expectedTotal });
 
   const ticketUrl = `${baseUrlOf(req)}/t/${ticket.token}`;
   ticket.ticketUrl = ticketUrl;
@@ -388,7 +388,8 @@ app.get('/api/v1/staff/stream', requireAuth({ allowQueryToken: true }), wrap(asy
 // Error handler JSON untuk seluruh /api
 // eslint-disable-next-line no-unused-vars
 app.use('/api', (err, req, res, next) => {
-  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message, code: err.code });
+  // err.extra: field tambahan opsional (mis. productName, serverTotal); error & code tetap ada
+  if (err instanceof HttpError) return res.status(err.status).json({ error: err.message, code: err.code, ...(err.extra || {}) });
   if (err?.type === 'entity.too.large') return res.status(413).json({ error: 'Ukuran data terlalu besar.' });
   if (err?.type === 'entity.parse.failed') return res.status(400).json({ error: 'Body JSON tidak valid.' });
   if (err?.code === '22P02') return res.status(404).json({ error: 'Data tidak ditemukan (ID tidak valid).' });
