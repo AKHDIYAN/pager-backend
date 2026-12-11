@@ -124,19 +124,27 @@ app.get('/api/v1/categories', auth, wrap(async (req, res) => {
   res.json(await store.getCategories(req.auth.outletId));
 }));
 
+// Setelah katalog berubah, tablet lain di outlet yang sama memuat ulang menu (event SSE catalog_updated)
+const catalogUpdated = (req, entity, action, id) =>
+  broadcastToStaff(req.auth.outletId, 'catalog_updated', { entity, action, id });
+
 app.post('/api/v1/categories', auth, wrap(async (req, res) => {
-  res.status(201).json(await store.addCategory(req.auth.outletId, req.body));
+  const c = await store.addCategory(req.auth.outletId, req.body);
+  catalogUpdated(req, 'category', 'create', c.id);
+  res.status(201).json(c);
 }));
 
 app.put('/api/v1/categories/:id', auth, wrap(async (req, res) => {
   const c = await store.updateCategory(req.auth.outletId, req.params.id, req.body);
   if (!c) return res.status(404).json({ error: 'Kategori tidak ditemukan' });
+  catalogUpdated(req, 'category', 'update', c.id);
   res.json(c);
 }));
 
 app.delete('/api/v1/categories/:id', auth, wrap(async (req, res) => {
   const ok = await store.deleteCategory(req.auth.outletId, req.params.id);
   if (!ok) return res.status(404).json({ error: 'Kategori tidak ditemukan' });
+  catalogUpdated(req, 'category', 'delete', Number(req.params.id));
   res.json({ success: true });
 }));
 
@@ -146,18 +154,21 @@ app.get('/api/v1/products', auth, wrap(async (req, res) => {
 
 app.post('/api/v1/products', auth, wrap(async (req, res) => {
   const p = await store.addProduct(req.auth.outletId, req.body);
+  catalogUpdated(req, 'product', 'create', p.id);
   res.status(201).json(p);
 }));
 
 app.put('/api/v1/products/:id', auth, wrap(async (req, res) => {
   const p = await store.updateProduct(req.auth.outletId, req.params.id, req.body);
   if (!p) return res.status(404).json({ error: 'Product not found' });
+  catalogUpdated(req, 'product', 'update', p.id);
   res.json(p);
 }));
 
 app.delete('/api/v1/products/:id', auth, wrap(async (req, res) => {
   const ok = await store.deleteProduct(req.auth.outletId, req.params.id);
   if (!ok) return res.status(404).json({ error: 'Product not found' });
+  catalogUpdated(req, 'product', 'delete', Number(req.params.id));
   res.json({ success: true });
 }));
 
