@@ -155,6 +155,10 @@
       background: var(--text-gray);
       color: #FFFFFF;
     }
+    .status-bar.cancelled {
+      background: #DC2626;
+      color: #FFFFFF;
+    }
 
     /* Ready Banner (Blinking Alert) */
     .ready-banner {
@@ -414,8 +418,9 @@
     let eventSource = null;
     let reminderTimer = null;
 
-    // Status halaman: loading | live | notfound | retrying | demo.
-    // SSE, polling, dan visibilitychange hanya bekerja di 'live'; 'notfound' & 'demo' tidak melakukan request.
+    // Status halaman: loading | live | notfound | retrying | demo | ended.
+    // SSE, polling, dan visibilitychange hanya bekerja di 'live'; 'notfound', 'demo' & 'ended' tidak melakukan request.
+    // 'ended' = pesanan sudah selesai (completed) atau dibatalkan (cancelled): status tidak akan berubah lagi.
     let pageState = 'loading';
     let retryTimer = null;
     let retryDelay = 3000;      // 3 dtk, berlipat sampai maks 30 dtk
@@ -619,7 +624,7 @@
       const outletName = pageState === 'demo' ? 'Kedai Kopi Aksiva' : (ticket.outletName || '');
       footerOutlet.textContent = outletName ? `${outletName} • ` : '';
       queueNumber.textContent = ticket.queueNumber || 'A001';
-      statusBar.classList.remove('ready', 'completed');
+      statusBar.classList.remove('ready', 'completed', 'cancelled');
 
       // Clear reminder if status is not ready
       if (ticket.status !== 'ready' && reminderTimer) {
@@ -651,6 +656,10 @@
       } else if (ticket.status === 'completed') {
         statusBar.classList.add('completed');
         statusBar.textContent = '✔️ Sudah Diambil - Terima Kasih!';
+        readyBanner.classList.add('hidden');
+      } else if (ticket.status === 'cancelled') {
+        statusBar.classList.add('cancelled');
+        statusBar.textContent = 'Pesanan dibatalkan. Silakan hubungi kasir.';
         readyBanner.classList.add('hidden');
       }
 
@@ -715,6 +724,25 @@
     // ==========================================
     let pollTimer = null;
 
+    // Pesanan selesai/dibatalkan: hentikan SSE, polling, dan pengingat bunyi (pageState 'ended')
+    function isFinishedTicket(t) {
+      return !!t && (t.status === 'completed' || t.status === 'cancelled');
+    }
+
+    function endTicket(t) {
+      if (pageState !== 'live') return;
+      pageState = 'ended';
+      stopRealtime();
+      if (reminderTimer) { clearInterval(reminderTimer); reminderTimer = null; }
+      if (t.status === 'cancelled') {
+        // Tombol & petunjuk bunyi tidak relevan lagi
+        [btnNotification, soundHint].forEach((el) => el.classList.add('hidden'));
+        setStatus('⛔ Pesanan dibatalkan', 'offline');
+      } else {
+        setStatus('✔️ Pesanan selesai');
+      }
+    }
+
     function handleTicketData(newTicket) {
       if (!newTicket) return;
       const prevStatus = ticket ? ticket.status : null;
@@ -729,6 +757,7 @@
 
       lastCallCount = newCallCount;
       renderTicket(newTicket);
+      if (isFinishedTicket(newTicket)) { endTicket(newTicket); return; }
 
       if (isCallTriggered) {
         console.log('🔔 Staff called ticket! Triggering chime & alerts...');
@@ -768,6 +797,7 @@
           try {
             const data = JSON.parse(e.data);
             handleTicketData(data);
+            if (pageState !== 'live') return; // tiket baru saja selesai/dibatalkan (ended)
             connectionStatus.textContent = '🟢 Terhubung Real-Time (Live)';
             connectionStatus.className = 'connection-status';
           } catch(err) {
@@ -815,7 +845,7 @@
     }
 
     async function loadLiveTicket(tkn) {
-      if (loadInFlight || pageState === 'notfound' || pageState === 'demo') return;
+      if (loadInFlight || pageState === 'notfound' || pageState === 'demo' || pageState === 'ended') return;
       loadInFlight = true;
       demoBar.classList.add('hidden');
       let res;
@@ -842,6 +872,8 @@
       setStatus('🟢 Terhubung Real-Time');
       lastCallCount = data.ticket.callCount || 0;
       renderTicket(data.ticket);
+      // Tiket yang sudah selesai/dibatalkan tidak perlu SSE maupun polling
+      if (isFinishedTicket(data.ticket)) { endTicket(data.ticket); return; }
       connectSSE();
     }
 

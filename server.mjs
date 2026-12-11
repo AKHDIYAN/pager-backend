@@ -3,7 +3,7 @@ import express from 'express';
 import QRCode from 'qrcode';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { OrderStore } from './lib/store.mjs';
+import { OrderStore, parseCancelReason } from './lib/store.mjs';
 import { initDb } from './lib/db.mjs';
 import { HttpError, login, logout, requireAuth } from './lib/auth.mjs';
 
@@ -307,6 +307,23 @@ app.post('/api/v1/queue/:ticketId/complete', auth, wrap(async (req, res) => {
   broadcastToTicket(ticket.token, 'ticket_update', ticket);
   broadcastToTicket(ticket.token, 'ticket:update', ticket);
   broadcastToStaff(req.auth.outletId, 'ticket_updated', { ticket, action: 'complete' });
+
+  res.json({ success: true, ticket });
+}));
+
+// 6b. Cancel Ticket (perbaikan 9): hanya order preparing/ready; alasan wajib
+app.post('/api/v1/queue/:ticketId/cancel', auth, wrap(async (req, res) => {
+  const { ticketId } = req.params;
+  const reason = parseCancelReason(req.body); // 400 bila kosong / > 200 karakter
+  const ticket = await runQueueAction(res, () => store.cancelTicket(req.auth.outletId, ticketId, req.auth, reason));
+  if (ticket === undefined) return; // sudah dibalas 409
+  if (!ticket) {
+    return res.status(404).json({ error: 'Tiket antrean tidak ditemukan' });
+  }
+
+  broadcastToTicket(ticket.token, 'ticket_update', ticket);
+  broadcastToTicket(ticket.token, 'ticket:update', ticket);
+  broadcastToStaff(req.auth.outletId, 'ticket_updated', { ticket, action: 'cancelled' });
 
   res.json({ success: true, ticket });
 }));

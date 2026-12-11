@@ -6,7 +6,7 @@ import { randomBytes, scryptSync } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import { verifyPassword } from '../lib/password.mjs';
 import { hashToken } from '../lib/auth.mjs';
-import { invalidStatusMessage, parseCategoryInput, priceOrderItems, resolveCashPayment } from '../lib/store.mjs';
+import { invalidStatusMessage, parseCategoryInput, priceOrderItems, resolveCashPayment, parseCancelReason } from '../lib/store.mjs';
 
 test('verifyPassword: bcrypt ($2a$/$2b$)', async () => {
   const h = bcrypt.hashSync('Rahasia123', 4);
@@ -140,5 +140,19 @@ test('resolveCashPayment: non-tunai selalu total & kembalian 0', () => {
     for (const v of [999_999_999, 'abc', -5, 0, undefined]) {
       assert.deepEqual(resolveCashPayment(m, v, 30000), { cashPaid: 30000, cashChange: 0 });
     }
+  }
+});
+
+// Perbaikan 9: alasan batal order
+test('parseCancelReason: di-trim, 1-200 karakter', () => {
+  assert.equal(parseCancelReason({ reason: '  Salah input  ' }), 'Salah input');
+  assert.equal(parseCancelReason({ reason: 'x'.repeat(200) }).length, 200);
+  assert.equal(parseCancelReason({ reason: `  ${'y'.repeat(200)}  ` }).length, 200);
+});
+
+test('parseCancelReason: kosong / bukan string / terlalu panjang -> 400 INVALID_INPUT', () => {
+  for (const body of [{}, null, undefined, { reason: '' }, { reason: '   ' }, { reason: null }, { reason: 5 },
+    { reason: ['Salah input'] }, { reason: 'z'.repeat(201) }]) {
+    assert.throws(() => parseCancelReason(body), (e) => e.status === 400 && e.code === 'INVALID_INPUT', JSON.stringify(body));
   }
 });
