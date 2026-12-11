@@ -205,12 +205,13 @@ app.get('/api/v1/reports/top-products', auth, wrap(async (req, res) => {
 
 // 2. Create POS Order
 app.post('/api/v1/pos/orders', auth, wrap(async (req, res) => {
-  const { paymentMethod = 'cash', items = [], cashPaid = 0, customerName = 'Pelanggan', orderType = 'dine_in', tableNo = '', expectedTotal = null } = req.body;
+  const { paymentMethod = 'cash', items = [], cashPaid = 0, customerName = 'Pelanggan', orderType = 'dine_in', tableNo = '', expectedTotal = null, clientOrderId = null } = req.body;
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({ error: 'Item pesanan tidak boleh kosong' });
   }
 
-  const { order, ticket } = await store.createOrder(req.auth.outletId, req.auth, { paymentMethod, items, cashPaid, customerName, orderType, tableNo, expectedTotal });
+  // created=false: clientOrderId sudah pernah dipakai -> pesanan lama dikembalikan (200), tanpa broadcast ulang
+  const { order, ticket, created } = await store.createOrder(req.auth.outletId, req.auth, { paymentMethod, items, cashPaid, customerName, orderType, tableNo, expectedTotal, clientOrderId });
 
   const ticketUrl = `${baseUrlOf(req)}/t/${ticket.token}`;
   ticket.ticketUrl = ticketUrl;
@@ -224,9 +225,9 @@ app.post('/api/v1/pos/orders', auth, wrap(async (req, res) => {
   });
 
   // Notify staff stream (hanya perangkat di toko yang sama)
-  broadcastToStaff(req.auth.outletId, 'order_created', { ticket, order });
+  if (created) broadcastToStaff(req.auth.outletId, 'order_created', { ticket, order });
 
-  res.status(201).json({
+  res.status(created ? 201 : 200).json({
     orderId: ticket.ticketId,
     orderNo: ticket.orderNo,
     queueNumber: ticket.queueNumber,
